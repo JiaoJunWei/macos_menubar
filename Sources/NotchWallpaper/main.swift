@@ -18,12 +18,6 @@ enum TopBandMode {
     case menuBarOnly
 }
 
-enum ScreenSelectionMode {
-    case automatic
-    case index(Int)
-    case name(String)
-}
-
 struct NotchRegionPixels {
     let left: CGFloat
     let right: CGFloat
@@ -50,35 +44,6 @@ func lerp(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat {
     return a + (b - a) * clamp01(t)
 }
 
-func printUsage() {
-    print("""
-    Usage: notchwall <input_image> [options]
-
-    Options:
-        -o, --output <path>     输出路径 (默认: input_notched.jpg)
-        -h, --height <pixels>   手动指定黑色区域高度
-        --auto                  自动检测屏幕安全区高度 (默认)
-        --menu                  使用目标屏幕真实菜单栏高度
-        --fullscreen            全屏模式高度 (0, 不添加黑边)
-        --fade                  开启全宽绚彩渐变效果（以刘海中心向两侧变化）
-        --fade-speed <0~1>      渐变速度: 0=最开始慢速, 1=快速（默认: 0.5）
-        --screen-index <n>      指定目标屏幕序号（从 1 开始）
-        --screen-name <text>    按屏幕名称模糊匹配目标屏幕
-        --list-screens          列出可用屏幕并退出
-        --no-fade               关闭绚彩渐变效果 (默认)
-
-    Examples:
-        notchwall wallpaper.jpg
-        notchwall wallpaper.jpg --auto
-        notchwall wallpaper.jpg --fade
-        notchwall wallpaper.jpg --fade --fade-speed 0.3
-        notchwall wallpaper.jpg -h 38 -o ~/Desktop/wall_dark.jpg
-        notchwall wallpaper.jpg --menu
-        notchwall wallpaper.jpg --screen-index 2 --fade
-        notchwall wallpaper.jpg --list-screens
-    """)
-}
-
 func screenLabel(_ screen: NSScreen, fallback index: Int) -> String {
     if #available(macOS 10.15, *) {
         let name = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -89,57 +54,21 @@ func screenLabel(_ screen: NSScreen, fallback index: Int) -> String {
     return "Display \(index + 1)"
 }
 
-func listAvailableScreens() {
+func resolveTargetScreenAutomatically() -> NSScreen? {
     let screens = NSScreen.screens
     if screens.isEmpty {
-        print("No screens found.")
-        return
-    }
-
-    for (index, screen) in screens.enumerated() {
-        let frame = screen.frame
-        let scale = screen.backingScaleFactor
-        let menuBarHeight = Int(resolveMenuBarHeightPixels(screen: screen, outputHeight: Int(round(frame.height * max(scale, 1)))))
-        let safeTop: Int
-        if #available(macOS 12.0, *) {
-            safeTop = Int(round(screen.safeAreaInsets.top))
-        } else {
-            safeTop = 0
-        }
-        print("[\(index + 1)] \(screenLabel(screen, fallback: index)) frame=\(Int(frame.width))x\(Int(frame.height)) scale=\(String(format: "%.2f", scale)) menuBar=\(menuBarHeight)px safeTop=\(safeTop)pt")
-    }
-}
-
-func resolveTargetScreen(selection: ScreenSelectionMode) -> NSScreen? {
-    let screens = NSScreen.screens
-    guard !screens.isEmpty else {
         return nil
     }
 
-    switch selection {
-    case .automatic:
-        if let main = NSScreen.main {
-            return main
-        }
-        if let menuBarScreen = screens.enumerated().first(where: { resolveMenuBarHeightPixels(screen: $0.element, outputHeight: Int(round($0.element.frame.height * max($0.element.backingScaleFactor, 1)))) > 0 })?.element {
-            return menuBarScreen
-        }
-        return screens.first
-    case .index(let requestedIndex):
-        let resolvedIndex = requestedIndex - 1
-        guard screens.indices.contains(resolvedIndex) else {
-            print("Error: 屏幕序号超出范围，共 \(screens.count) 个屏幕")
-            exit(1)
-        }
-        return screens[resolvedIndex]
-    case .name(let query):
-        let lowered = query.lowercased()
-        if let matched = screens.enumerated().first(where: { screenLabel($0.element, fallback: $0.offset).lowercased().contains(lowered) })?.element {
-            return matched
-        }
-        print("Error: 未找到名称包含 \"\(query)\" 的屏幕")
-        exit(1)
+    if let main = NSScreen.main {
+        return main
     }
+
+    if let menuBarScreen = screens.enumerated().first(where: { resolveMenuBarHeightPixels(screen: $0.element, outputHeight: Int(round($0.element.frame.height * max($0.element.backingScaleFactor, 1)))) > 0 })?.element {
+        return menuBarScreen
+    }
+
+    return screens.first
 }
 
 func resolveMenuBarHeightPixels(screen: NSScreen, outputHeight: Int) -> CGFloat {
@@ -418,7 +347,30 @@ func drawFullWidthVibrantGradient(
     }
 }
 
-func processImage(inputPath: String, outputPath: String, notchHeightMode: NotchHeightMode, useFade: Bool, fadeSpeed: CGFloat, screenSelection: ScreenSelectionMode) {
+enum WallpaperProcessingError: Error, LocalizedError {
+    case invalidInput(path: String)
+    case contextCreationFailed(width: Int, height: Int)
+    case missingOutputImage
+    case destinationCreationFailed
+    case saveFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidInput(let path):
+            return "无法读取图片：\(path)"
+        case .contextCreationFailed(let width, let height):
+            return "无法创建位图上下文（\(width)x\(height)）"
+        case .missingOutputImage:
+            return "处理完成但未生成输出图像"
+        case .destinationCreationFailed:
+            return "无法创建输出文件"
+        case .saveFailed:
+            return "输出保存失败"
+        }
+    }
+}
+
+func processImage(inputPath: String, outputPath: String, notchHeightMode: NotchHeightMode, useFade: Bool, fadeSpeed: CGFloat) throws {
     // 读取输入图片
     let inputURL: URL
     if inputPath.hasPrefix("/") {
@@ -430,13 +382,12 @@ func processImage(inputPath: String, outputPath: String, notchHeightMode: NotchH
     guard
           let imageSource = CGImageSourceCreateWithURL(inputURL as CFURL, nil),
           let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
-        print("Error: 无法读取图片: \(inputPath)")
-        exit(1)
+        throw WallpaperProcessingError.invalidInput(path: inputPath)
     }
 
     let inputWidth = cgImage.width
     let inputHeight = cgImage.height
-    let screen = resolveTargetScreen(selection: screenSelection)
+    let screen = resolveTargetScreenAutomatically()
     let renderTarget = resolveRenderTarget(inputWidth: inputWidth, inputHeight: inputHeight, screen: screen)
     let width = renderTarget.width
     let height = renderTarget.height
@@ -490,8 +441,7 @@ func processImage(inputPath: String, outputPath: String, notchHeightMode: NotchH
         space: colorSpace,
         bitmapInfo: bitmapInfo
     ) else {
-        print("Error: 无法创建图形上下文")
-        exit(1)
+        throw WallpaperProcessingError.contextCreationFailed(width: width, height: height)
     }
 
     // 绘制原图
@@ -549,16 +499,14 @@ func processImage(inputPath: String, outputPath: String, notchHeightMode: NotchH
 
     // 获取处理后的图片
     guard let outputImage = context.makeImage() else {
-        print("Error: 无法生成输出图片")
-        exit(1)
+        throw WallpaperProcessingError.missingOutputImage
     }
 
     // 保存图片
     let outputURL = URL(fileURLWithPath: outputPath)
 
     guard let destination = CGImageDestinationCreateWithURL(outputURL as CFURL, outputImageFormat.type, 1, nil) else {
-        print("Error: 无法创建输出文件")
-        exit(1)
+        throw WallpaperProcessingError.destinationCreationFailed
     }
 
     // 复制原图的元数据
@@ -574,92 +522,228 @@ func processImage(inputPath: String, outputPath: String, notchHeightMode: NotchH
 
     CGImageDestinationAddImage(destination, outputImage, finalProperties as CFDictionary)
 
-    if CGImageDestinationFinalize(destination) {
-        print("✅ 完成: \(outputPath)")
-    } else {
-        print("Error: 保存失败")
-        exit(1)
+    if !CGImageDestinationFinalize(destination) {
+        throw WallpaperProcessingError.saveFailed
     }
 }
 
-// MARK: - Main
+enum MenuBarAppError: Error, LocalizedError {
+    case downloadFailed
 
-let arguments = CommandLine.arguments
-
-if arguments.count < 2 || arguments.contains("-help") || arguments.contains("--help") {
-    printUsage()
-    exit(0)
-}
-
-let inputPath = arguments[1]
-var outputPath: String?
-var notchHeightMode: NotchHeightMode = .auto
-var useFade = false
-var fadeSpeed: CGFloat = 0.5
-var screenSelection: ScreenSelectionMode = .automatic
-
-// 解析参数
-var i = 2
-while i < arguments.count {
-    let arg = arguments[i]
-    switch arg {
-    case "-o", "--output":
-        if i + 1 < arguments.count {
-            outputPath = arguments[i + 1]
-            i += 1
+    var errorDescription: String? {
+        switch self {
+        case .downloadFailed:
+            return "下载随机壁纸失败"
         }
-    case "-h", "--height":
-        if i + 1 < arguments.count, let h = Double(arguments[i + 1]) {
-            notchHeightMode = .manual(CGFloat(h))
-            i += 1
-        }
-    case "--auto":
-        notchHeightMode = .auto
-    case "--menu":
-        notchHeightMode = .menuBar
-    case "--fullscreen":
-        notchHeightMode = .manual(0)
-    case "--fade":
-        useFade = true
-    case "--fade-speed":
-        if i + 1 < arguments.count, let v = Double(arguments[i + 1]) {
-            fadeSpeed = clamp01(CGFloat(v))
-            i += 1
-        }
-    case "--screen-index":
-        if i + 1 < arguments.count, let v = Int(arguments[i + 1]), v > 0 {
-            screenSelection = .index(v)
-            i += 1
-        }
-    case "--screen-name":
-        if i + 1 < arguments.count {
-            screenSelection = .name(arguments[i + 1])
-            i += 1
-        }
-    case "--list-screens":
-        listAvailableScreens()
-        exit(0)
-    case "--no-fade":
-        useFade = false
-    default:
-        break
     }
-    i += 1
 }
 
-// 默认输出路径
-if outputPath == nil {
-    let url = URL(fileURLWithPath: inputPath)
-    let filename = url.deletingPathExtension().lastPathComponent
-    let ext = url.pathExtension
-    outputPath = "\(filename)_notched.\(ext)"
+final class WallpaperMenuBarController: NSObject {
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private var isProcessing = false
+    private let workDirectory: URL = {
+        let picturesURL = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Pictures")
+        return picturesURL.appendingPathComponent("NoNotchWallpaper", isDirectory: true)
+    }()
+
+    override init() {
+        super.init()
+        guard let button = statusItem.button else { return }
+
+        button.title = "NW"
+        button.toolTip = "左键：随机换壁纸  右键：菜单"
+        if let image = NSImage(systemSymbolName: "photo", accessibilityDescription: "No Notch Wallpaper") {
+            image.isTemplate = true
+            button.image = image
+            button.title = ""
+        }
+        button.target = self
+        button.action = #selector(handleStatusItemClick(_:))
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+    }
+
+    @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {
+        guard let event = NSApp.currentEvent else {
+            refreshWallpaper()
+            return
+        }
+
+        if event.type == .rightMouseUp {
+            showContextMenu()
+        } else {
+            refreshWallpaper()
+        }
+    }
+
+    @objc private func refreshFromMenu() {
+        refreshWallpaper()
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+
+    private func showContextMenu() {
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem(title: "随机更新壁纸", action: #selector(refreshFromMenu), keyEquivalent: "r"))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "退出", action: #selector(quitApp), keyEquivalent: "q"))
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    private func setBusy(_ busy: Bool) {
+        isProcessing = busy
+        guard let button = statusItem.button else { return }
+
+        if busy {
+            button.toolTip = "正在下载并处理随机壁纸..."
+            button.alphaValue = 0.6
+        } else {
+            button.toolTip = "左键：随机换壁纸  右键：菜单"
+            button.alphaValue = 1.0
+        }
+    }
+
+    private func refreshWallpaper() {
+        guard !isProcessing else { return }
+        setBusy(true)
+
+        do {
+            try FileManager.default.createDirectory(at: workDirectory, withIntermediateDirectories: true)
+        } catch {
+            setBusy(false)
+            print("Error: 创建目录失败: \(error.localizedDescription)")
+            NSSound.beep()
+            return
+        }
+
+        let renderTarget = resolveRenderTarget(inputWidth: 3024, inputHeight: 1964, screen: resolveTargetScreenAutomatically())
+        let width = max(1200, renderTarget.width)
+        let height = max(800, renderTarget.height)
+
+        let timestamp = Int(Date().timeIntervalSince1970)
+        let sourceURL = workDirectory.appendingPathComponent("wallpaper_source_\(timestamp).jpg")
+        let outputURL = workDirectory.appendingPathComponent("wallpaper_notch_\(timestamp).jpg")
+
+        downloadRandomWallpaper(width: width, height: height, destination: sourceURL) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                self.setBusy(false)
+                print("Error: \(error.localizedDescription)")
+                NSSound.beep()
+            case .success:
+                self.processAndApplyWallpaper(inputURL: sourceURL, outputURL: outputURL) { processResult in
+                    self.setBusy(false)
+                    switch processResult {
+                    case .failure(let error):
+                        print("Error: \(error.localizedDescription)")
+                        NSSound.beep()
+                    case .success:
+                        self.cleanupOldOutputs(keeping: sourceURL, outputURL: outputURL)
+                    }
+                }
+            }
+        }
+    }
+
+    private func downloadRandomWallpaper(width: Int, height: Int, destination: URL, completion: @escaping (Result<Void, Error>) -> Void) {
+        let randomToken = UUID().uuidString
+        guard let url = URL(string: "https://picsum.photos/\(width)/\(height).jpg?random=\(randomToken)") else {
+            completion(.failure(MenuBarAppError.downloadFailed))
+            return
+        }
+
+        let task = URLSession.shared.downloadTask(with: url) { tempURL, _, error in
+            if let error {
+                DispatchQueue.main.async { completion(.failure(error)) }
+                return
+            }
+            guard let tempURL else {
+                DispatchQueue.main.async { completion(.failure(MenuBarAppError.downloadFailed)) }
+                return
+            }
+            do {
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try FileManager.default.removeItem(at: destination)
+                }
+                try FileManager.default.moveItem(at: tempURL, to: destination)
+                DispatchQueue.main.async { completion(.success(())) }
+            } catch {
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
+        task.resume()
+    }
+
+    private func processAndApplyWallpaper(inputURL: URL, outputURL: URL, completion: @escaping (Result<Void, Error>) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try processImage(
+                    inputPath: inputURL.path,
+                    outputPath: outputURL.path,
+                    notchHeightMode: .auto,
+                    useFade: true,
+                    fadeSpeed: 0.3
+                )
+                DispatchQueue.main.async {
+                    do {
+                        try self.applyWallpaper(from: outputURL)
+                        completion(.success(()))
+                    } catch {
+                        completion(.failure(error))
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    completion(.failure(error))
+                }
+            }
+        }
+    }
+
+    private func applyWallpaper(from url: URL) throws {
+        for screen in NSScreen.screens {
+            try NSWorkspace.shared.setDesktopImageURL(url, for: screen, options: [:])
+        }
+    }
+
+    private func cleanupOldOutputs(keeping sourceURL: URL, outputURL: URL) {
+        guard let items = try? FileManager.default.contentsOfDirectory(at: workDirectory, includingPropertiesForKeys: nil) else {
+            return
+        }
+
+        for fileURL in items {
+            let name = fileURL.lastPathComponent
+            if name.hasPrefix("wallpaper_source_") || name.hasPrefix("wallpaper_notch_") {
+                if fileURL != sourceURL && fileURL != outputURL {
+                    try? FileManager.default.removeItem(at: fileURL)
+                }
+            }
+        }
+    }
 }
 
-processImage(
-    inputPath: inputPath,
-    outputPath: outputPath!,
-    notchHeightMode: notchHeightMode,
-    useFade: useFade,
-    fadeSpeed: fadeSpeed,
-    screenSelection: screenSelection
-)
+final class WallpaperMenuBarAppDelegate: NSObject, NSApplicationDelegate {
+    private var controller: WallpaperMenuBarController?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        controller = WallpaperMenuBarController()
+    }
+}
+
+var menuBarAppDelegateHolder: WallpaperMenuBarAppDelegate?
+
+func runMenuBarApp() {
+    let app = NSApplication.shared
+    let delegate = WallpaperMenuBarAppDelegate()
+    menuBarAppDelegateHolder = delegate
+    app.setActivationPolicy(.accessory)
+    app.delegate = delegate
+    app.run()
+}
+
+runMenuBarApp()
